@@ -11,6 +11,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app.py layout.py ./
 COPY templates ./templates
+COPY scripts ./scripts
 
 RUN mkdir -p /data && chown -R 1001:1001 /app /data
 

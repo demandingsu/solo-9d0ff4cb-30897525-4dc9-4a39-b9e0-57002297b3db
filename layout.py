@@ -22,6 +22,8 @@ as possible on its own.
 
 from __future__ import annotations
 
+from bisect import bisect_right
+
 
 class LayoutError(ValueError):
     """Raised when a stored page break is crossed by a correspondence."""
@@ -266,6 +268,22 @@ def compute_layout(n_sources, n_targets, edges, breaks=()):
     }
 
 
+def breaks_are_monotone(breaks):
+    """True when the break points form one non-decreasing page sequence.
+
+    Fixed printed pages are ordered in both columns, so after sorting by
+    ``(k, t)`` neither coordinate may decrease (the same invariant
+    ``compute_layout`` enforces).
+    """
+    previous_k = previous_t = -1
+    for brk in sorted(breaks, key=lambda b: (b["k"], b["t"])):
+        k, t = brk["k"], brk["t"]
+        if k < previous_k or t < previous_t:
+            return False
+        previous_k, previous_t = k, t
+    return True
+
+
 def collapsed_breaks(n_sources, n_targets, breaks):
     """Normalise breaks: drop ones at the outer corners, merge duplicates.
 
@@ -285,3 +303,146 @@ def collapsed_breaks(n_sources, n_targets, breaks):
         seen.add((k, t))
         result.append(brk)
     return result
+
+
+# --------------------------------------------------------------------------
+# Keeping fixed page breaks aligned with sentences across insert/delete
+# --------------------------------------------------------------------------
+#
+# A break ``(k, t)`` is a cut after ``k`` source and ``t`` target sentences.
+# When one sentence is inserted or deleted in one column at 1-based position
+# ``p`` (zero-based index ``p - 1``), a cut strictly after that index
+# (``coord >= p``) moves by +/-1; cuts at or before the edit gap stay put.
+# This keeps every surviving sentence on its original fixed page and, for an
+# insertion right at a page boundary (``coord == p - 1``), places the new
+# sentence on the page of the sentence it was inserted before.
+
+
+def _coord(brk, column):
+    return brk["k"] if column == "source" else brk["t"]
+
+
+def _with_coord(brk, column, value):
+    new_brk = dict(brk)
+    if column == "source":
+        new_brk["k"] = value
+    else:
+        new_brk["t"] = value
+    return new_brk
+
+
+def shift_breaks_for_insert(breaks, column, position):
+    """Return copies of ``breaks`` with coordinates shifted for an insert.
+
+    The new sentence takes 1-based slot ``position`` (it is inserted before the
+    sentence currently at that position; ``position == n + 1`` is an append).
+    A break cut in the edited column at ``coord >= position`` shifts one count
+    later so the break remains anchored to the same original sentences; all
+    other breaks are unchanged.  The input list/dicts are not modified.
+    """
+    if column not in ("source", "target"):
+        raise ValueError("column must be 'source' or 'target'")
+    return [
+        _with_coord(
+            brk,
+            column,
+            _coord(brk, column) + 1
+            if _coord(brk, column) >= position
+            else _coord(brk, column),
+        )
+        for brk in breaks
+    ]
+
+
+def shift_breaks_for_delete(breaks, column, position):
+    """Return copies of ``breaks`` with coordinates shifted for a delete.
+
+    ``position`` is the 1-based position of the sentence being removed.  A
+    break cut in the edited column at ``coord >= position`` shifts one count
+    earlier; the shift is the exact inverse of
+    :func:`shift_breaks_for_insert` for the sentence that was inserted.  The
+    input list/dicts are not modified.
+    """
+    if column not in ("source", "target"):
+        raise ValueError("column must be 'source' or 'target'")
+    return [
+        _with_coord(
+            brk,
+            column,
+            _coord(brk, column) - 1
+            if _coord(brk, column) >= position
+            else _coord(brk, column),
+        )
+        for brk in breaks
+    ]
+
+
+def find_emptied_page_on_delete(n_sources, n_targets, breaks, column, position):
+    """Check whether deleting one sentence empties a fixed-delimited page.
+
+    The deleted sentence belongs to exactly one segment of the fixed
+    pagination (the rectangle between two consecutive break points, or between
+    the start/end and the first/last break).  The coordinate shift performed
+    by :func:`shift_breaks_for_delete` removes the deleted sentence from that
+    segment only; every other segment keeps its sentence counts.  A page is
+    empty only when it holds no sentence in *either* column -- a page with
+    sentences in just one column is still valid (one side may be blank).
+
+    Returns a description dict (including ``responsible_break``, the break the
+    teacher should cancel first) when the deletion would empty a page, or
+    ``None`` when the deletion is allowed.
+    """
+    if column not in ("source", "target"):
+        raise ValueError("column must be 'source' or 'target'")
+    n_edited = n_sources if column == "source" else n_targets
+    if not (1 <= position <= n_edited):
+        raise ValueError("deletion position is outside the sentence range")
+    if not breaks:
+        return None
+
+    ordered = sorted(breaks, key=lambda brk: (brk["k"], brk["t"]))
+    source_cuts = [0] + [brk["k"] for brk in ordered] + [n_sources]
+    target_cuts = [0] + [brk["t"] for brk in ordered] + [n_targets]
+    # Well-formed fixed pagination is monotone in both columns (the same
+    # invariant compute_layout enforces).  A non-monotone stored set cannot
+    # define pages; leave the delete decision to the normal render path.
+    if any(source_cuts[i] > source_cuts[i + 1] for i in range(len(source_cuts) - 1)):
+        return None
+    if any(target_cuts[i] > target_cuts[i + 1] for i in range(len(target_cuts) - 1)):
+        return None
+    edited_cuts = source_cuts if column == "source" else target_cuts
+    other_cuts = target_cuts if column == "source" else source_cuts
+
+    index = position - 1
+    # Non-decreasing cuts; bisect_right picks the segment containing ``index``
+    # even when consecutive breaks share a coordinate in this column.
+    page = bisect_right(edited_cuts, index) - 1
+    if not (0 <= page < len(ordered) + 1):
+        return None
+
+    edited_count = edited_cuts[page + 1] - edited_cuts[page]
+    other_count = other_cuts[page + 1] - other_cuts[page]
+    if edited_count < 1:
+        # The located segment does not actually contain the sentence; defensive.
+        return None
+    edited_after = edited_count - 1
+    other_after = other_count
+    if edited_after > 0 or other_after > 0:
+        return None
+
+    ending_break = ordered[page] if page < len(ordered) else None
+    starting_break = ordered[page - 1] if page > 0 else None
+    # The break rendered at the end of this page is the natural one to cancel;
+    # for the final page there is no ending break, so name the last fixed
+    # break that opens it.
+    responsible_break = ending_break or starting_break
+    return {
+        "page_number": page + 1,
+        "column": column,
+        "position": position,
+        "source_count": source_cuts[page + 1] - source_cuts[page],
+        "target_count": target_cuts[page + 1] - target_cuts[page],
+        "starting_break": starting_break,
+        "ending_break": ending_break,
+        "responsible_break": responsible_break,
+    }

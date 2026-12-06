@@ -13,6 +13,16 @@ Data model (SQLite):
 Positions are 1-based in the database and rewritten to a contiguous
 1..N sequence whenever a sentence is inserted or deleted, so that the
 order of the NT/teacher's book is preserved exactly.
+
+Fixed page breaks store counts ``(k, t)`` in the *current* sentence order.
+Inserting or deleting a sentence shifts the affected column's break
+coordinates (see ``layout.shift_breaks_for_insert/delete``) so the fixed
+paper pagination stays anchored to the same sentences: inserting before a
+sentence puts the new sentence on that sentence's original page, appending
+puts it on the last page, and deleting never silently drops a break.  If a
+deletion would leave a fixed-delimited page empty in both columns, the whole
+delete is rolled back and the UI is told to cancel the corresponding break
+first (``layout.find_emptied_page_on_delete``).
 """
 
 from __future__ import annotations
@@ -340,23 +350,41 @@ def register_routes(app, get_db):
                 return _fail(db, document_id, "插入位置必须是整数。")
             if position < 1 or position > max_position + 1:
                 return _fail(db, document_id, "插入位置超出范围。")
-            _renumber(db, table, document_id)
-            before = db.execute(
-                f"SELECT id, position FROM {table} WHERE document_id = ? AND position >= ? ORDER BY position DESC",
-                (document_id, position),
-            ).fetchall()
-            for row in before:
-                db.execute(
-                    f"UPDATE {table} SET position = position + 1 WHERE id = ?",
-                    (row["id"],),
-                )
-            position_value = position
         else:
-            position_value = max_position + 1
+            # No position: append to the end, which lands on the last page.
+            position = max_position + 1
+
+        _renumber(db, table, document_id)
+        # Move existing sentences at/after the slot aside, highest first so
+        # the UNIQUE(document_id, position) constraint never clashes.
+        before = db.execute(
+            f"SELECT id, position FROM {table} WHERE document_id = ? AND position >= ? ORDER BY position DESC",
+            (document_id, position),
+        ).fetchall()
+        for row in before:
+            db.execute(
+                f"UPDATE {table} SET position = position + 1 WHERE id = ?",
+                (row["id"],),
+            )
         db.execute(
             f"INSERT INTO {table} (document_id, position, text) VALUES (?, ?, ?)",
-            (document_id, position_value, text),
+            (document_id, position, text),
         )
+
+        # Keep every fixed page break anchored to the same paper gap: a break
+        # cut at or after the insertion slot moves one count in this column.
+        breaks = db.execute(
+            "SELECT id, k, t FROM page_break WHERE document_id = ?",
+            (document_id,),
+        ).fetchall()
+        adjusted = layout_engine.shift_breaks_for_insert(
+            _breaks_as_dicts(breaks), kind, position
+        )
+        for brk in adjusted:
+            db.execute(
+                "UPDATE page_break SET k = ?, t = ? WHERE id = ? AND document_id = ?",
+                (brk["k"], brk["t"], brk["id"], document_id),
+            )
         db.commit()
         return redirect(url_for("handout", document_id=document_id, message="已添加句子。"))
 
@@ -373,17 +401,65 @@ def register_routes(app, get_db):
             abort(400)
         table = "source_sentence" if kind == "source" else "target_sentence"
         row = db.execute(
-            f"SELECT id FROM {table} WHERE id = ? AND document_id = ?",
+            f"SELECT id, position FROM {table} WHERE id = ? AND document_id = ?",
             (sentence_id, document_id),
         ).fetchone()
         if row is None:
             return _fail(db, document_id, "找不到要删除的句子。")
-        db.execute(f"DELETE FROM {table} WHERE id = ?", (sentence_id,))
-        _renumber(db, table, document_id)
-        db.commit()
-        # Deleting a sentence can leave page breaks beyond the new end or
-        # inside a pair's new span; such breaks are no longer printable.
-        _drop_invalid_breaks(db, document_id)
+        position = row["position"]
+
+        n_sources = db.execute(
+            "SELECT COUNT(*) AS c FROM source_sentence WHERE document_id = ?",
+            (document_id,),
+        ).fetchone()["c"]
+        n_targets = db.execute(
+            "SELECT COUNT(*) AS c FROM target_sentence WHERE document_id = ?",
+            (document_id,),
+        ).fetchone()["c"]
+        breaks = db.execute(
+            "SELECT id, k, t FROM page_break WHERE document_id = ?",
+            (document_id,),
+        ).fetchall()
+        break_dicts = _breaks_as_dicts(breaks)
+
+        # Pre-flight: if this deletion would empty a whole fixed-delimited
+        # page, reject the entire change before writing anything and ask the
+        # teacher to cancel the corresponding break first.
+        emptied = layout_engine.find_emptied_page_on_delete(
+            n_sources, n_targets, break_dicts, kind, position
+        )
+        if emptied is not None:
+            return _fail(
+                db, document_id, _empty_page_error(emptied, kind)
+            )
+
+        # Delete the sentence; pair rows referencing it cascade via FK.
+        try:
+            db.execute(f"DELETE FROM {table} WHERE id = ?", (sentence_id,))
+            _renumber(db, table, document_id)
+
+            # Shift the surviving break coordinates so the remaining sentences
+            # keep their original page assignments; breaks are never dropped here.
+            adjusted = layout_engine.shift_breaks_for_delete(
+                break_dicts, kind, position
+            )
+            for brk in adjusted:
+                db.execute(
+                    "UPDATE page_break SET k = ?, t = ? WHERE id = ? AND document_id = ?",
+                    (brk["k"], brk["t"], brk["id"], document_id),
+                )
+            db.commit()
+        except sqlite3.IntegrityError:
+            # Degenerate/overlapping stored breaks can make the shifted
+            # coordinates collide on the unique (document_id, k, t) key.
+            # Roll back the whole delete and ask the teacher to tidy breaks.
+            db.rollback()
+            return _fail(
+                db,
+                document_id,
+                "删除后固定分页点会发生重叠，无法保持纸本分页。"
+                "已退回整次改动，请先在“固定分页点”中取消或调整冲突的分页，再删除该句。",
+            )
         return redirect(url_for("handout", document_id=document_id, message="已删除句子。"))
 
     @app.route("/doc/<int:document_id>/pair", methods=["POST"])
@@ -502,6 +578,18 @@ def register_routes(app, get_db):
             return _fail(db, document_id, "分页点超出句子范围。")
         if (k, t) in ((0, 0), (sources, targets)):
             return _fail(db, document_id, "分页点必须位于讲义内部，不能是开头或结尾。")
+        existing_breaks = db.execute(
+            "SELECT id, k, t FROM page_break WHERE document_id = ?",
+            (document_id,),
+        ).fetchall()
+        candidate_breaks = _breaks_as_dicts(existing_breaks) + [{"k": k, "t": t}]
+        if not layout_engine.breaks_are_monotone(candidate_breaks):
+            return _fail(
+                db,
+                document_id,
+                "新分页点与已有分页的先后顺序冲突：纸本分页在原文、译文两栏都必须按句序"
+                "单调排列；请换一个位置，或先取消冲突的分页点。",
+            )
         pairs = db.execute(
             """SELECT p.source_id, p.target_id FROM pair p
                JOIN source_sentence s ON s.id = p.source_id
@@ -598,52 +686,23 @@ def _fail(db, document_id, error):
     return body, status
 
 
-def _drop_invalid_breaks(db, document_id):
-    """Remove page breaks that the current sentences/pairs can no longer host.
-
-    Deleting a sentence can push a break past the end of a column, or make a
-    break fall inside a pair (the two sentences moved closer together).
-    Dropping such breaks is safe: they no longer describe the fixed print.
-    """
-    sources = db.execute(
-        "SELECT * FROM source_sentence WHERE document_id = ? ORDER BY position",
-        (document_id,),
-    ).fetchall()
-    targets = db.execute(
-        "SELECT * FROM target_sentence WHERE document_id = ? ORDER BY position",
-        (document_id,),
-    ).fetchall()
-    pairs = db.execute(
-        """SELECT p.source_id, p.target_id FROM pair p
-           JOIN source_sentence s ON s.id = p.source_id
-           JOIN target_sentence t ON t.id = p.target_id
-           WHERE s.document_id = ? AND t.document_id = ?""",
-        (document_id, document_id),
-    ).fetchall()
-    breaks = db.execute(
-        "SELECT * FROM page_break WHERE document_id = ? ORDER BY k, t",
-        (document_id,),
-    ).fetchall()
-    n_sources, n_targets = len(sources), len(targets)
-    edges = _edge_list(sources, targets, pairs)
-    seen = set()
-    for brk in breaks:
-        k, t = brk["k"], brk["t"]
-        keep = (
-            0 <= k <= n_sources
-            and 0 <= t <= n_targets
-            and (k, t) not in ((0, 0), (n_sources, n_targets))
-            and (k, t) not in seen
-            and all(
-                not ((i < k and j >= t) or (i >= k and j < t))
-                for i, j in edges
-            )
+def _empty_page_error(info, kind):
+    """Build the rejection message for a delete that would empty a fixed page."""
+    column_label = "原文" if kind == "source" else "译文"
+    brk = info.get("responsible_break")
+    if brk is not None:
+        break_loc = "原文第 {k} 句后 / 译文第 {t} 句后".format(
+            k=brk["k"], t=brk["t"]
         )
-        if keep:
-            seen.add((k, t))
-        else:
-            db.execute("DELETE FROM page_break WHERE id = ?", (brk["id"],))
-    db.commit()
+        break_hint = "相应分页点（{loc}）".format(loc=break_loc)
+    else:
+        break_hint = "相应分页点"
+    return (
+        "删除这句{col}会让固定分页划出的第 {page} 页整页变空："
+        "该页的{col}栏只剩被删的这一句，另一栏没有句子（一栏留空可以，"
+        "两栏全空则该页不应存在）。已退回整次改动，句子、对照与分页均未变动。"
+        "请先在下方“固定分页点”中取消{hint}，再删除该句。"
+    ).format(col=column_label, page=info["page_number"], hint=break_hint)
 
 
 def _short(text, limit=24):

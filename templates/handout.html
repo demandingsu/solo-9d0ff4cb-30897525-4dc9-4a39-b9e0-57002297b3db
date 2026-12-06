@@ -34,6 +34,8 @@
   button { padding:6px 12px; border:1px solid #2a5d8f; background:#2a5d8f; color:#fff; border-radius:5px; cursor:pointer; font: inherit; }
   button.ghost { background:#fff; color:#2a5d8f; }
   button.danger { border-color:#b5544e; background:#fff; color:#b5544e; }
+  button.mini { padding:2px 9px; font-size:12px; }
+  .list .sentence-text { flex:1; min-width:0; word-break:break-word; }
   .list { margin:0; padding-left: 0; list-style:none; font-size:13px; }
   .list li { display:flex; align-items:center; gap:6px; padding:4px 0; border-bottom:1px dotted #e3e6eb; }
   .list li:last-child { border-bottom:0; }
@@ -74,7 +76,7 @@
       {% endfor %}
       {% if page.break %}
         <hr class="page-break">
-        <div class="page-break-label">
+        <div class="page-break-label" id="break-{{ page.break.id }}">
           固定分页点：原文第 {{ page.break.k }} 句后 / 译文第 {{ page.break.t }} 句后
           <form method="post" action="{{ url_for('delete_break', document_id=doc['id']) }}" style="display:inline">
             <input type="hidden" name="break_id" value="{{ page.break.id }}">
@@ -92,17 +94,17 @@
         <form method="post" action="{{ url_for('add_sentence', document_id=doc['id']) }}">
           <input type="hidden" name="kind" value="source">
           <input type="text" name="text" placeholder="原文句子" required>
-          <input type="number" name="position" min="1" max="{{ n_sources + 1 }}" placeholder="插入位置">
+          <input type="number" id="source-position" name="position" min="1" max="{{ n_sources + 1 }}" placeholder="插在第几句前">
           <button type="submit">加原文</button>
         </form>
         <form method="post" action="{{ url_for('add_sentence', document_id=doc['id']) }}">
           <input type="hidden" name="kind" value="target">
           <input type="text" name="text" placeholder="译文句子" required>
-          <input type="number" name="position" min="1" max="{{ n_targets + 1 }}" placeholder="插入位置">
+          <input type="number" id="target-position" name="position" min="1" max="{{ n_targets + 1 }}" placeholder="插在第几句前">
           <button type="submit">加译文</button>
         </form>
       </div>
-      <p class="muted" style="font-size:12px; color:#8a919b; margin:10px 0 0">插入位置留空则追加到末尾。</p>
+      <p class="muted" style="font-size:12px; color:#8a919b; margin:10px 0 0">位置填“要插在其前面的那句”的当前序号（例如填 4，新句就放在原第 4 句所在的页）；留空则追加到末页。插删句子会自动平移固定分页点的计数，原有句子的页码与对照保持不变。</p>
     </div>
 
     <div class="card">
@@ -172,11 +174,12 @@
           <strong>原文</strong>
           <ul class="list">
             {% for s in sources %}
-            <li><span>{{ s.position }}. {{ s.text }}</span>
+            <li><span class="sentence-text">{{ s.position }}. {{ s.text }}</span>
+              <button type="button" class="ghost mini insert-before" data-column="source" data-position="{{ s.position }}" title="把新原文插在第 {{ s.position }} 句前（新句落在该句原所在页）">前插</button>
               <form method="post" action="{{ url_for('delete_sentence', document_id=doc['id']) }}">
                 <input type="hidden" name="kind" value="source">
                 <input type="hidden" name="sentence_id" value="{{ s.id }}">
-                <button class="danger" type="submit">删</button>
+                <button class="danger mini" type="submit">删</button>
               </form>
             </li>
             {% else %}<li class="muted">暂无</li>{% endfor %}
@@ -186,11 +189,12 @@
           <strong>译文</strong>
           <ul class="list">
             {% for t in targets %}
-            <li><span>{{ t.position }}. {{ t.text }}</span>
+            <li><span class="sentence-text">{{ t.position }}. {{ t.text }}</span>
+              <button type="button" class="ghost mini insert-before" data-column="target" data-position="{{ t.position }}" title="把新译文插在第 {{ t.position }} 句前（新句落在该句原所在页）">前插</button>
               <form method="post" action="{{ url_for('delete_sentence', document_id=doc['id']) }}">
                 <input type="hidden" name="kind" value="target">
                 <input type="hidden" name="sentence_id" value="{{ t.id }}">
-                <button class="danger" type="submit">删</button>
+                <button class="danger mini" type="submit">删</button>
               </form>
             </li>
             {% else %}<li class="muted">暂无</li>{% endfor %}
@@ -203,8 +207,30 @@
   <details class="help">
     <summary>排版规则说明</summary>
     <p>把每一列切成若干连续小段，原文段与译文段一一配对成一行；某一行可以只有原文或只有译文。凡是有对照关系的句子必须落在同一行，因此这一行的原文段要包含该原文句，译文段也要包含该译文句。目标是在满足全部约束时让行数最多、每行切得最细。</p>
-    <p>固定分页点把讲义切为若干独立页；每一页内部再各自细分为最多行。新增对照关系若会横跨固定分页点，改动会被拒绝并提示两端的句子，对照表与分页保持原状。</p>
+    <p>固定分页点把讲义切为若干独立页；每一页内部再各自细分为最多行。新增对照关系若会横跨固定分页点，改动会被拒绝并提示两端的句子，对照表与分页保持原状；网页与 <code>/doc/&lt;id&gt;/layout.json</code> 接口都按更新后的分页校验。</p>
+    <p>纸本页码已定稿：在某句前插入新句时，新句放在该句原来所在的页；留空位置追加的句子放在末页。插句、删句会自动平移固定分页点的计数，其余句子的页码和它们之间的对照保持不变，分页点不会被悄悄删除。若删句会让某个固定分页划出的整页在两栏都变空，本次删除会整体退回，并提示先取消相应分页。</p>
   </details>
 </main>
+<script>
+(function () {
+  var inputs = {
+    source: document.getElementById("source-position"),
+    target: document.getElementById("target-position")
+  };
+  document.querySelectorAll("button.insert-before").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var input = inputs[btn.getAttribute("data-column")];
+      if (!input) return;
+      input.value = btn.getAttribute("data-position");
+      var form = input.closest("form");
+      if (form) {
+        form.scrollIntoView({ behavior: "smooth", block: "center" });
+        var text = form.querySelector('input[name="text"]');
+        if (text) text.focus();
+      }
+    });
+  });
+})();
+</script>
 </body>
 </html>
